@@ -1,0 +1,1 @@
+{"description":"A local, browser-based situational-awareness map built on public open data.","engines":{"node":">=18"},"name":"worldview","private":true,"scripts":{"start":"node server.mjs","test":"node --test"},"type":"module","version":"0.3.0"}
