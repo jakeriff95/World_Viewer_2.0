@@ -4,14 +4,25 @@ import { createReadStream } from 'node:fs';
 import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { DEFAULT_CONFIG, publicConfig, mergeConfig } from './lib/config.mjs';
+import { queryLayers } from './lib/query.mjs';
+import { analystSummary } from './lib/analyst.mjs';
+import { fetchJson, toNum } from './lib/util.mjs';
+import { LAYERS } from './lib/layers/index.mjs';
+
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(__dirname);
 const APP_DIR = join(ROOT, 'app');
+const EXAMPLES_DIR = join(ROOT, 'examples');
 const DATA_DIR = join(ROOT, 'data');
 const CONFIG_PATH = join(DATA_DIR, 'config.json');
 const WATCHLIST_PATH = join(DATA_DIR, 'watchlists.json');
 const SNAPSHOT_DIR = join(DATA_DIR, 'snapshots');
-const DEFAULT_PORT = Number(process.env.PORT || 8787);
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '127.0.0.1';
+
+const BODY_LIMIT = 1_000_000;          // 1 MB for normal requests
+const SNAPSHOT_BODY_LIMIT = 10_000_000; // 10 MB for snapshots
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -25,21 +36,12 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-const DEFAULT_CONFIG = {
-  openaiApiKey: '',
-  openaiModel: 'gpt-4.1-mini',
-  googleMapsApiKey: '',
-  cesiumIonToken: '',
-  openSkyClientId: '',
-  openSkyClientSecret: '',
-  aisFeedUrl: '',
-  aisUsername: '',
-  trafficIncidentsUrl: '',
-  trafficTileUrl: '',
-  camerasUrl: '',
-  customGeoJsonUrl: '',
-  transitFeeds: [],
-};
+/** Turn a relative path like /examples/x.json into an absolute local URL. */
+export function resolveUrl(u) {
+  if (typeof u !== 'string') return u;
+  if (u.startsWith('/')) return `http://127.0.0.1:${PORT}${u}`;
+  return u;
+}
 
 async function ensureDataLayout() {
   await mkdir(DATA_DIR, { recursive: true });
@@ -50,8 +52,7 @@ async function ensureDataLayout() {
 
 async function readJson(path, fallback) {
   try {
-    const raw = await readFile(path, 'utf8');
-    return JSON.parse(raw);
+    return JSON.parse(await readFile(path, 'utf8'));
   } catch {
     return fallback;
   }
@@ -61,140 +62,57 @@ async function writeJson(path, value) {
   await writeFile(path, JSON.stringify(value, null, 2), 'utf8');
 }
 
+async function loadConfig() {
+  const stored = await readJson(CONFIG_PATH, {});
+  return { ...DEFAULT_CONFIG, ...stored };
+}
+
 function json(res, code, value) {
-  res.writeHead(code, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-  });
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
 }
 
 function text(res, code, value) {
-  res.writeHead(code, {
-    'Content-Type': 'text/plain; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-  });
+  res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end(value);
 }
 
-async function getBody(req) {
+class HttpError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+/** Read and parse a JSON body, enforcing a size cap. */
+async function getBody(req, maxBytes = BODY_LIMIT) {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) throw new HttpError(413, `Request body too large (limit ${maxBytes} bytes)`);
+    chunks.push(chunk);
+  }
   const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : {};
-}
-
-async function fetchJson(url, headers = {}) {
-  const res = await fetch(url, { headers });
-  if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
-  return res.json();
-}
-
-function toNum(v) {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-}
-
-function inBounds(lat, lon, bbox) {
-  if (!bbox) return true;
-  return lat >= bbox.south && lat <= bbox.north && lon >= bbox.west && lon <= bbox.east;
-}
-
-async function loadEarthquakes(bbox) {
-  const data = await fetchJson('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson');
-  const items = (data.features || []).map((f) => ({
-    id: f.id,
-    type: 'earthquake',
-    title: f.properties?.title || 'Earthquake',
-    mag: f.properties?.mag,
-    time: f.properties?.time,
-    lat: f.geometry?.coordinates?.[1],
-    lon: f.geometry?.coordinates?.[0],
-    depth: f.geometry?.coordinates?.[2],
-    url: f.properties?.url,
-  })).filter((x) => inBounds(x.lat, x.lon, bbox));
-  return items;
-}
-
-async function loadNaturalEvents() {
-  const data = await fetchJson('https://eonet.gsfc.nasa.gov/api/v3/events?status=open');
-  return (data.events || []).flatMap((e) => (e.geometry || []).map((g, idx) => ({
-    id: `${e.id}-${idx}`,
-    type: 'natural_event',
-    title: e.title,
-    category: e.categories?.[0]?.title || 'Event',
-    time: g.date,
-    lat: g.coordinates?.[1],
-    lon: g.coordinates?.[0],
-    url: e.link,
-  })));
-}
-
-async function loadFlights(bbox, config) {
-  const params = bbox ? `?lamin=${bbox.south}&lomin=${bbox.west}&lamax=${bbox.north}&lomax=${bbox.east}` : '';
-  const headers = {};
-  if (config.openSkyClientId && config.openSkyClientSecret) {
-    const token = Buffer.from(`${config.openSkyClientId}:${config.openSkyClientSecret}`).toString('base64');
-    headers.Authorization = `Basic ${token}`;
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, 'Request body is not valid JSON');
   }
-  const data = await fetchJson(`https://opensky-network.org/api/states/all${params}`, headers);
-  return (data.states || []).map((s, idx) => ({
-    id: s[0] || `flight-${idx}`,
-    type: 'flight',
-    callsign: (s[1] || '').trim(),
-    country: s[2],
-    time: s[3] || s[4],
-    lon: s[5],
-    lat: s[6],
-    altitude: s[7],
-    onGround: s[8],
-    speed: s[9],
-    heading: s[10],
-    verticalRate: s[11],
-    squawk: s[14],
-  })).filter((x) => x.lat != null && x.lon != null);
 }
 
-async function loadWeatherPoint(lat, lon) {
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,wind_speed_10m,relative_humidity_2m,weather_code&hourly=temperature_2m,wind_speed_10m&forecast_days=1`;
-  return fetchJson(url);
-}
-
-async function loadTransitStatic(bbox) {
-  const q = `
-[out:json][timeout:25];
-(
-  node["railway"="station"](${bbox.south},${bbox.west},${bbox.north},${bbox.east});
-  way["railway"~"rail|subway|light_rail|tram"](${bbox.south},${bbox.west},${bbox.north},${bbox.east});
-  node["highway"="bus_stop"](${bbox.south},${bbox.west},${bbox.north},${bbox.east});
-);
-out body geom;`;
-  const data = await fetchJson('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q));
-  const stations = [];
-  const busStops = [];
-  const lines = [];
-  for (const el of data.elements || []) {
-    if (el.type === 'node' && el.tags?.railway === 'station') {
-      stations.push({ id: `st-${el.id}`, type: 'train_station', name: el.tags.name || 'Station', lat: el.lat, lon: el.lon });
-    }
-    if (el.type === 'node' && el.tags?.highway === 'bus_stop') {
-      busStops.push({ id: `bus-${el.id}`, type: 'bus_stop', name: el.tags.name || 'Bus Stop', lat: el.lat, lon: el.lon });
-    }
-    if (el.type === 'way' && Array.isArray(el.geometry)) {
-      lines.push({
-        id: `line-${el.id}`,
-        type: 'train_line',
-        name: el.tags?.name || el.tags?.ref || 'Rail Line',
-        geometry: el.geometry.map((p) => [p.lat, p.lon]),
-      });
-    }
+/**
+ * POST guard: require a JSON content type and a localhost Host header.
+ * The Host check blocks DNS-rebinding attacks from malicious websites.
+ */
+function guardPost(req) {
+  const ct = String(req.headers['content-type'] || '');
+  if (!ct.includes('application/json')) {
+    throw new HttpError(415, 'POST requires Content-Type: application/json');
   }
-  return { stations, busStops, lines };
-}
-
-async function loadJsonFeed(url) {
-  if (!url) return [];
-  return fetchJson(url);
+  const host = String(req.headers.host || '').toLowerCase();
+  const hostname = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  if (!['localhost', '127.0.0.1', '::1'].includes(hostname)) {
+    throw new HttpError(403, 'POST only accepted from localhost');
+  }
 }
 
 async function saveSnapshot(body) {
@@ -215,40 +133,13 @@ async function listSnapshots() {
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 50);
 }
 
-async function analystSummary(prompt, context, config) {
-  if (!config.openaiApiKey) {
-    return {
-      mode: 'local',
-      text: `Local summary for: ${prompt}\n\nVisible counts: ${Object.entries(context.counts || {}).map(([k, v]) => `${k}: ${v}`).join(', ') || 'none'}\nSnapshot count: ${context.snapshots?.length || 0}`,
-    };
-  }
-  const payload = {
-    model: config.openaiModel || 'gpt-4.1-mini',
-    input: [
-      { role: 'system', content: [{ type: 'input_text', text: 'You are an OSINT situational awareness analyst. Summarize visible evidence, note uncertainty, and stay concise.' }] },
-      { role: 'user', content: [{ type: 'input_text', text: `${prompt}\n\nContext JSON:\n${JSON.stringify(context).slice(0, 120000)}` }] },
-    ],
-  };
-  const res = await fetch('https://api.openai.com/v1/responses', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.openaiApiKey}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) throw new Error(`OpenAI failed: ${res.status}`);
-  const data = await res.json();
-  const text = data.output_text || 'No response text returned.';
-  return { mode: 'openai', text };
-}
-
-function serveStatic(req, res) {
-  const url = new URL(req.url, 'http://localhost');
-  let filePath = normalize(decodeURIComponent(url.pathname));
-  if (filePath === '/') filePath = '/index.html';
-  const target = resolve(APP_DIR, '.' + filePath);
-  if (!target.startsWith(APP_DIR)) return text(res, 403, 'Forbidden');
+function serveStatic(req, res, pathname) {
+  const isExample = pathname.startsWith('/examples/');
+  const baseDir = isExample ? ROOT : APP_DIR;
+  let filePath = normalize(decodeURIComponent(pathname));
+  if (filePath === '/' || filePath === '\\') filePath = '/index.html';
+  const target = resolve(baseDir, '.' + filePath);
+  if (!target.startsWith(baseDir)) return text(res, 403, 'Forbidden');
   const ext = extname(target).toLowerCase();
   const type = MIME[ext] || 'application/octet-stream';
   const stream = createReadStream(target);
@@ -262,29 +153,52 @@ await ensureDataLayout();
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    });
-    return res.end();
-  }
-
   try {
+    if (req.method === 'POST') guardPost(req);
+
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return json(res, 200, { ok: true, port: DEFAULT_PORT, now: new Date().toISOString() });
+      return json(res, 200, { ok: true, port: PORT, now: new Date().toISOString() });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/config') {
-      return json(res, 200, await readJson(CONFIG_PATH, DEFAULT_CONFIG));
+      return json(res, 200, publicConfig(await loadConfig()));
     }
 
     if (req.method === 'POST' && url.pathname === '/api/config') {
       const body = await getBody(req);
-      const next = { ...DEFAULT_CONFIG, ...body };
+      const next = mergeConfig(await loadConfig(), body);
       await writeJson(CONFIG_PATH, next);
-      return json(res, 200, { ok: true, config: next });
+      return json(res, 200, { ok: true, config: publicConfig(next) });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/layers') {
+      const config = await loadConfig();
+      return json(res, 200, LAYERS.map((l) => ({
+        id: l.id,
+        label: l.label,
+        needsBbox: Boolean(l.needsBbox),
+        configured: l.enabled ? Boolean(l.enabled(config)) : true,
+      })));
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/layers/query') {
+      const body = await getBody(req);
+      const config = await loadConfig();
+      const result = await queryLayers(
+        { bbox: body.bbox || null, layers: body.layers || {} },
+        { config, resolveUrl },
+      );
+      return json(res, 200, result);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/weather/point') {
+      const lat = toNum(url.searchParams.get('lat'));
+      const lon = toNum(url.searchParams.get('lon'));
+      if (lat === null || lon === null || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        return json(res, 400, { ok: false, error: 'lat must be in [-90, 90] and lon in [-180, 180]' });
+      }
+      const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,wind_speed_10m,relative_humidity_2m,weather_code&hourly=temperature_2m,wind_speed_10m&forecast_days=1`;
+      return json(res, 200, await fetchJson(weatherUrl));
     }
 
     if (req.method === 'GET' && url.pathname === '/api/watchlists') {
@@ -302,62 +216,23 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/snapshot') {
-      return json(res, 200, await saveSnapshot(await getBody(req)));
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/weather/point') {
-      const lat = toNum(url.searchParams.get('lat'));
-      const lon = toNum(url.searchParams.get('lon'));
-      return json(res, 200, await loadWeatherPoint(lat, lon));
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/layers/query') {
-      const body = await getBody(req);
-      const bbox = body.bbox || null;
-      const layers = body.layers || {};
-      const config = await readJson(CONFIG_PATH, DEFAULT_CONFIG);
-      const bundle = {};
-
-      if (layers.earthquakes) bundle.earthquakes = await loadEarthquakes(bbox);
-      if (layers.naturalEvents) bundle.naturalEvents = await loadNaturalEvents();
-      if (layers.flights) bundle.flights = await loadFlights(bbox, config);
-      if (bbox && (layers.trainStations || layers.busStops || layers.trainLines)) {
-        const transit = await loadTransitStatic(bbox);
-        if (layers.trainStations) bundle.trainStations = transit.stations;
-        if (layers.busStops) bundle.busStops = transit.busStops;
-        if (layers.trainLines) bundle.trainLines = transit.lines;
-      }
-      if (layers.transitVehicles && Array.isArray(config.transitFeeds)) {
-        const all = [];
-        for (const feed of config.transitFeeds) {
-          try {
-            const rows = await loadJsonFeed(feed.url);
-            all.push(...rows.map((r) => ({ ...r, feedName: feed.name || 'Transit Feed' })));
-          } catch {}
-        }
-        bundle.transitVehicles = all;
-      }
-      if (layers.trafficIncidents && config.trafficIncidentsUrl) bundle.trafficIncidents = await loadJsonFeed(config.trafficIncidentsUrl);
-      if (layers.cameras && config.camerasUrl) bundle.cameras = await loadJsonFeed(config.camerasUrl);
-      if (layers.custom && config.customGeoJsonUrl) bundle.custom = await loadJsonFeed(config.customGeoJsonUrl);
-      if (layers.ais && config.aisFeedUrl) bundle.ais = await loadJsonFeed(config.aisFeedUrl);
-
-      return json(res, 200, bundle);
+      return json(res, 200, await saveSnapshot(await getBody(req, SNAPSHOT_BODY_LIMIT)));
     }
 
     if (req.method === 'POST' && url.pathname === '/api/analyst') {
       const body = await getBody(req);
-      const config = await readJson(CONFIG_PATH, DEFAULT_CONFIG);
+      const config = await loadConfig();
       const result = await analystSummary(body.prompt || 'Summarize the situation.', body.context || {}, config);
       return json(res, 200, result);
     }
 
-    return serveStatic(req, res);
+    if (req.method !== 'GET') return json(res, 404, { ok: false, error: 'Not found' });
+    return serveStatic(req, res, url.pathname);
   } catch (error) {
-    return json(res, 500, { ok: false, error: String(error?.message || error) });
+    return json(res, error.code || 500, { ok: false, error: String(error?.message || error) });
   }
 });
 
-server.listen(DEFAULT_PORT, () => {
-  console.log(`Worldview MVP listening on http://localhost:${DEFAULT_PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`Worldview listening on http://${HOST}:${PORT}`);
 });
