@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/cesium@1.118/Build/Cesium/Cesium.js"></script>
   <link rel="stylesheet" href="https://unpkg.com/cesium@1.118/Build/Cesium/Widgets/widgets.css" />
+  <script src="https://cdn.jsdelivr.net/npm/satellite.js@5/dist/satellite.min.js"></script>
 </head>
 <body>
   <div class="layout">
@@ -79,10 +80,30 @@
   <dialog id="settingsDialog">
     <form method="dialog" class="settings-form">
       <h2>Settings</h2>
+      <label>Analyst Provider
+        <select id="cfgAnalystProvider">
+          <option value="anthropic">Anthropic (Claude)</option>
+          <option value="openai">OpenAI</option>
+          <option value="local">Local summary (no AI)</option>
+        </select>
+      </label>
+      <label>Anthropic API Key <input id="cfgAnthropicKey" type="password" /></label>
+      <label>Anthropic Model <input id="cfgAnthropicModel" type="text" /></label>
       <label>OpenAI API Key <input id="cfgOpenAiKey" type="password" /></label>
       <label>OpenAI Model <input id="cfgOpenAiModel" type="text" /></label>
       <label>Google Maps API Key <input id="cfgGoogleKey" type="text" /></label>
       <label>Cesium ion Token <input id="cfgCesium" type="text" /></label>
+      <label>OpenWeatherMap API Key <input id="cfgOwmKey" type="password" /></label>
+      <label>Satellite Group
+        <select id="cfgSatGroup">
+          <option value="stations">Stations (ISS etc.)</option>
+          <option value="visual">Visual</option>
+          <option value="weather">Weather</option>
+          <option value="gps-ops">GPS operational</option>
+          <option value="science">Science</option>
+          <option value="starlink">Starlink</option>
+        </select>
+      </label>
       <label>OpenSky Client ID <input id="cfgOpenSkyId" type="text" /></label>
       <label>OpenSky Client Secret <input id="cfgOpenSkySecret" type="password" /></label>
       <label>AIS Feed URL <input id="cfgAisUrl" type="text" /></label>
